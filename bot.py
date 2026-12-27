@@ -88,11 +88,6 @@ class SubmitForm(ui.Modal, title="Register a Server"):
         e.add_field(name="📅 Server created", value=discord.utils.format_dt(created, "D"))
         e.add_field(name="👥 Members", value=str(inv.approximate_member_count or "Unknown"))
         e.add_field(name="👤 Submitted by", value=i.user.mention)
-        created = discord.utils.snowflake_time(inv.guild.id)
-        count = inv.approximate_member_count
-        e.add_field(name="📅 Created", value=discord.utils.format_dt(created, "D"))
-        e.add_field(name="👥 Members", value=str(count) if count is not None else "Unknown")
-        e.add_field(name="👤 Submitted by", value=i.user.mention)
         msg = await ch.send(embed=e, view=PartnerButton(), allowed_mentions=NONE)
         c["listings"][str(msg.id)] = {"user": i.user.id, "ad": ad, "link": inv.url, "channel": ch.id}
         save()
