@@ -61,10 +61,10 @@ async def close(thread):
     try: await thread.edit(locked=True, archived=True)
     except discord.HTTPException: pass
 
-async def valid_invite(text):
+async def valid_invite(text, counts=False):
     m = INVITE.search(text)
     if not m: return None
-    try: inv = await bot.fetch_invite(m.group(1))
+    try: inv = await bot.fetch_invite(m.group(1), with_counts=counts)
     except discord.HTTPException: return None
     return inv if inv.guild else None
 
@@ -78,12 +78,21 @@ class SubmitForm(ui.Modal, title="Register a Server"):
         c = cfg(i.guild)
         ch = await get_channel(i.guild, c.get("submitted"))
         if not ch: return await reply(i, "Staff need to run /submitted first.")
-        inv = await valid_invite(self.link.value)
+        inv = await valid_invite(self.link.value, counts=True)
         if not inv: return await reply(i, "That invite link is invalid or expired.")
         ad = INVITE.sub("", self.ad.value).strip() or "No description."
         e = discord.Embed(title=f"🌐 {inv.guild.name}", description=ad, color=0x6C4CF1)
         if inv.guild.icon: e.set_thumbnail(url=inv.guild.icon.url)
         else: e.set_thumbnail(url="https://cdn.discordapp.com/embed/avatars/0.png")
+        created = discord.utils.snowflake_time(inv.guild.id)
+        e.add_field(name="📅 Server created", value=discord.utils.format_dt(created, "D"))
+        e.add_field(name="👥 Members", value=str(inv.approximate_member_count or "Unknown"))
+        e.add_field(name="👤 Submitted by", value=i.user.mention)
+        created = discord.utils.snowflake_time(inv.guild.id)
+        count = inv.approximate_member_count
+        e.add_field(name="📅 Created", value=discord.utils.format_dt(created, "D"))
+        e.add_field(name="👥 Members", value=str(count) if count is not None else "Unknown")
+        e.add_field(name="👤 Submitted by", value=i.user.mention)
         msg = await ch.send(embed=e, view=PartnerButton(), allowed_mentions=NONE)
         c["listings"][str(msg.id)] = {"user": i.user.id, "ad": ad, "link": inv.url, "channel": ch.id}
         save()
