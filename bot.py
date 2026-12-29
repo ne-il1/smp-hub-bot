@@ -1,4 +1,4 @@
-import os, re, json, time, asyncio, datetime as dt
+import os, re, json, time, heapq, asyncio, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import discord
@@ -13,6 +13,9 @@ LINK = re.compile(r"https?://\S+|www\.\S+|\b[\w-]+\.(?:com|net|org|gg|io|me|xyz|
 REASONS = ["NSFW", "Wrong Ping", "Problem in Ad", "Store", "Other"]
 PING_ROLES = discord.AllowedMentions(everyone=False, roles=True, users=True)
 USERS = discord.AllowedMentions(everyone=False, roles=False, users=True)
+BLUE = 0x87CEFA
+
+def box(text=None, **kw): return discord.Embed(description=text, color=BLUE, **kw)
 NONE = discord.AllowedMentions.none()
 
 try:
@@ -26,7 +29,7 @@ def save():
 
 def cfg(guild):
     c = DB.setdefault(str(guild.id), {})
-    for k in ("welcome", "quota", "sticky", "listings", "threads", "loa", "cooldown"): c.setdefault(k, {})
+    for k in ("welcome", "quota", "sticky", "servers", "ratings", "feeds", "threads", "loa", "cooldown"): c.setdefault(k, {})
     for k in ("allowed", "words", "leaves", "counts"): c.setdefault(k, [])
     return c
 
@@ -34,8 +37,8 @@ def is_admin(m): return isinstance(m, discord.Member) and m.guild_permissions.ad
 def is_staff(m): return is_admin(m) or any(r.id == cfg(m.guild).get("staff") for r in getattr(m, "roles", []))
 
 async def reply(i, text, **kw):
-    if i.response.is_done(): await i.followup.send(text, ephemeral=True, **kw)
-    else: await i.response.send_message(text, ephemeral=True, **kw)
+    if i.response.is_done(): await i.followup.send(embed=box(text), ephemeral=True, **kw)
+    else: await i.response.send_message(embed=box(text), ephemeral=True, **kw)
 
 def chunks(text): return [text[n:n + 2000] for n in range(0, len(text), 2000)]
 
@@ -68,7 +71,105 @@ async def valid_invite(text, counts=False):
     except discord.HTTPException: return None
     return inv if inv.guild else None
 
-# ---------------- submissions ----------------
+# ---------------- server directory ----------------
+TAGS = ["SMP", "Community server", "Store", "Server finder", "MC server", "Service"]
+SORTS = {"most": "Most members", "fewest": "Fewest members", "best": "Best rating",
+         "count": "Most ratings", "close": "Closest to your members", "new": "Newest (all servers)"}
+NEVER = "That invite expires or is invalid. Please use an invite link that **never expires**."
+
+async def find_invite(link):
+    """Returns the invite for a link or code, or None."""
+    m = INVITE.search(link)
+    code = m.group(1) if m else link.strip()
+    if not re.fullmatch(r"[\w-]+", code): return None
+    try: inv = await bot.fetch_invite(code)
+    except discord.HTTPException: return None
+    return inv if inv.guild else None
+
+def stars(c, gid):
+    votes = c["ratings"].get(gid, {}).values()
+    return (sum(votes) / len(votes) if votes else 0.0), len(votes)
+
+def live(c): return [(g, s) for g, s in c["servers"].items() if s["ok"]]
+
+def learn(c, uid, tags, points):
+    feed = c["feeds"].setdefault(str(uid), {"scores": {}, "seen": [], "last": time.time()})
+    for t in tags: feed["scores"][t] = max(-5, min(30, feed["scores"].get(t, 0) + points))
+
+def card(c, gid, s):
+    avg, n = stars(c, gid)
+    e = box(s["ad"][:4000], title=f"🌐 {s['name']}"[:256])
+    e.set_thumbnail(url=s["icon"])
+    e.add_field(name="📅 Created", value=f"<t:{s['created']}:D>")
+    e.add_field(name="👥 Members", value=str(s["members"]))
+    e.add_field(name="⭐ Rating", value=f"{avg:.1f} ({n})" if n else "No ratings yet")
+    e.add_field(name="🏷️ Tags", value=", ".join(s["tags"]))
+    e.add_field(name="👤 Submitted by", value=f"<@{s['user']}>")
+    view = ui.View(timeout=None)
+    view.add_item(SrvButton("partner", gid))
+    view.add_item(ui.Button(label="Join", emoji="🔗", url=s["link"]))
+    view.add_item(SrvButton("rate", gid))
+    return e, view
+
+async def show(guild, member, picks, footer):
+    """Refreshes the member's own private thread with these servers."""
+    c = cfg(guild)
+    async with bot.locks[f"feed{member.id}"]:
+        feed = c["feeds"].setdefault(str(member.id), {"scores": {}, "seen": [], "last": time.time()})
+        th = await get_channel(guild, feed.get("thread"))
+        if th is None:
+            parent = await get_channel(guild, c.get("submitted"))
+            if parent is None: return None
+            th = await private_thread(parent, f"servers-{member.name}", [member])
+            feed["thread"] = th.id
+        else:
+            if th.archived: await th.edit(archived=False)
+            try: await th.purge(limit=60, check=lambda m: m.author == bot.user)
+            except discord.HTTPException: pass
+        for gid, s in picks:
+            e, view = card(c, gid, s)
+            await th.send(embed=e, view=view)
+        await th.send(embed=box(footer if picks else "No servers found yet."))
+        feed["seen"] = [g for g, _ in picks]
+        save()
+        return th
+
+def recommend(c, uid):
+    """Tiny scoring pass: tag taste + rating + freshness, minus just-seen."""
+    feed = c["feeds"].get(str(uid), {})
+    taste, seen, now = feed.get("scores", {}), set(feed.get("seen", [])), time.time()
+    def score(item):
+        gid, s = item
+        avg, n = stars(c, gid)
+        match = sum(taste.get(t, 0) for t in s["tags"]) / len(s["tags"])
+        fresh = max(0, 1 - (now - s["posted"]) / 2592000)
+        return match + (avg if n >= 3 else 2.5) + fresh - (3 if gid in seen else 0)
+    return heapq.nlargest(25, (x for x in live(c) if x[1]["user"] != uid), key=score)
+
+def search(c, tags, sort, size):
+    newest = sorted(live(c), key=lambda x: x[1]["posted"], reverse=True)
+    found = {}
+    for t in tags:
+        found.update([x for x in newest if t in x[1]["tags"]][:25])
+    items = sorted(found.items(), key=lambda x: x[1]["posted"], reverse=True)
+    if sort == "most": items.sort(key=lambda x: -x[1]["members"])
+    elif sort == "fewest": items.sort(key=lambda x: x[1]["members"])
+    elif sort == "close": items.sort(key=lambda x: abs(x[1]["members"] - size))
+    elif sort == "count": items.sort(key=lambda x: -stars(c, x[0])[1])
+    elif sort == "best":
+        items.sort(key=lambda x: (-1, -stars(c, x[0])[0]) if stars(c, x[0])[1] >= 3 else (0, 0))
+    return items[:25]
+
+class TagPick(ui.View):
+    def __init__(self, gid, data):
+        super().__init__(timeout=600); self.gid, self.data = gid, data
+    @ui.select(placeholder="Choose 1 to 4 tags", min_values=1, max_values=4, options=[discord.SelectOption(label=t) for t in TAGS])
+    async def pick(self, i, select):
+        c = cfg(i.guild)
+        c["servers"][self.gid] = {**self.data, "tags": select.values}
+        save()
+        await i.response.edit_message(embed=box("Your server has been registered!"), view=None)
+
 class SubmitForm(ui.Modal, title="Register a Server"):
     ad = ui.TextInput(label="Paste your ad here", style=discord.TextStyle.paragraph, max_length=2000)
     link = ui.TextInput(label="Paste your link here", max_length=200)
@@ -76,48 +177,125 @@ class SubmitForm(ui.Modal, title="Register a Server"):
     async def on_submit(self, i):
         await i.response.defer(ephemeral=True)
         c = cfg(i.guild)
-        ch = await get_channel(i.guild, c.get("submitted"))
-        if not ch: return await reply(i, "Staff need to run /submitted first.")
-        inv = await valid_invite(self.link.value, counts=True)
-        if not inv: return await reply(i, "That invite link is invalid or expired.")
-        ad = INVITE.sub("", self.ad.value).strip() or "No description."
-        e = discord.Embed(title=f"🌐 {inv.guild.name}", description=ad, color=0x6C4CF1)
-        if inv.guild.icon: e.set_thumbnail(url=inv.guild.icon.url)
-        else: e.set_thumbnail(url="https://cdn.discordapp.com/embed/avatars/0.png")
-        created = discord.utils.snowflake_time(inv.guild.id)
-        e.add_field(name="📅 Server created", value=discord.utils.format_dt(created, "D"))
-        e.add_field(name="👥 Members", value=str(inv.approximate_member_count or "Unknown"))
-        e.add_field(name="👤 Submitted by", value=i.user.mention)
-        msg = await ch.send(embed=e, view=PartnerButton(), allowed_mentions=NONE)
-        c["listings"][str(msg.id)] = {"user": i.user.id, "ad": ad, "link": inv.url, "channel": ch.id}
-        save()
-        await reply(i, "Your server has been listed!")
+        inv = await find_invite(self.link.value)
+        if not inv or inv.expires_at or inv.max_age: return await reply(i, NEVER)
+        gid = str(inv.guild.id)
+        old = c["servers"].get(gid)
+        if old and old["user"] != i.user.id:
+            return await reply(i, "That server is already registered by someone else.")
+        icon = inv.guild.icon.url if inv.guild.icon else "https://cdn.discordapp.com/embed/avatars/0.png"
+        data = {"user": i.user.id, "ad": INVITE.sub("", self.ad.value).strip() or "No description.",
+                "link": inv.url, "code": inv.code, "name": inv.guild.name, "icon": icon,
+                "created": int(discord.utils.snowflake_time(inv.guild.id).timestamp()),
+                "members": inv.approximate_member_count or 0, "posted": time.time(), "ok": True}
+        await reply(i, "Choose your server's tags.", view=TagPick(gid, data))
 
 class RegisterButton(ui.View):
     def __init__(self): super().__init__(timeout=None)
     @ui.button(label="Register a Server", emoji="📝", style=discord.ButtonStyle.primary, custom_id="register")
     async def go(self, i, _): await i.response.send_modal(SubmitForm())
 
-class PartnerButton(ui.View):
+async def deliver(i, picks, footer):
+    th = await show(i.guild, i.user, picks, footer)
+    await reply(i, f"Your servers are here: {th.mention}" if th else "Staff need to run /submitted first.")
+
+class SizeForm(ui.Modal, title="Your server"):
+    size = ui.TextInput(label="How many members does your server have?", max_length=8)
+    def __init__(self, tags): super().__init__(); self.tags = tags
+    async def on_submit(self, i):
+        if not self.size.value.isdecimal(): return await reply(i, "Please enter a number.")
+        await i.response.defer(ephemeral=True)
+        await deliver(i, search(cfg(i.guild), self.tags, "close", int(self.size.value)), "Here are the servers closest to yours.")
+
+class BrowseMenu(ui.View):
+    def __init__(self):
+        super().__init__(timeout=600); self.tags, self.sort = [], None
+    @ui.select(placeholder="What are you searching for?", max_values=7, options=[discord.SelectOption(label=t) for t in TAGS + ["A little bit of everything"]])
+    async def what(self, i, select):
+        self.tags = TAGS if "A little bit of everything" in select.values else list(select.values)
+        await i.response.defer()
+    @ui.select(placeholder="How should they be sorted?", options=[discord.SelectOption(label=v, value=k) for k, v in SORTS.items()])
+    async def how(self, i, select):
+        self.sort = select.values[0]
+        await i.response.defer()
+    @ui.button(label="Show servers", style=discord.ButtonStyle.success)
+    async def run(self, i, _):
+        if not self.tags or not self.sort: return await reply(i, "Answer both questions first.")
+        c = cfg(i.guild)
+        learn(c, i.user.id, self.tags, 1); save()
+        if self.sort == "close": return await i.response.send_modal(SizeForm(self.tags))
+        await i.response.defer(ephemeral=True)
+        await deliver(i, search(c, self.tags, self.sort, 0), "Here are the servers you asked for.")
+
+class BrowsePanel(ui.View):
     def __init__(self): super().__init__(timeout=None)
-    @ui.button(label="Partner", emoji="🤝", style=discord.ButtonStyle.primary, custom_id="partner")
-    async def go(self, i, _):
+    @ui.button(label="Browse Servers", emoji="🔎", style=discord.ButtonStyle.primary, custom_id="browse")
+    async def browse(self, i, _): await reply(i, "Tell me what you're looking for.", view=BrowseMenu())
+    @ui.button(label="Explore", emoji="🧭", style=discord.ButtonStyle.success, custom_id="explore")
+    async def explore(self, i, _):
         await i.response.defer(ephemeral=True)
         c = cfg(i.guild)
-        item = c["listings"].get(str(i.message.id))
-        if not item: return await reply(i, "This listing no longer exists.")
-        if item["user"] == i.user.id: return await reply(i, "This is your own listing.")
-        for tid, t in c["threads"].items():
-            if t.get("kind") == "chat" and t.get("listing") == i.message.id and t["user"] == i.user.id:
-                return await reply(i, f"You already have a thread: <#{tid}>")
-        try: owner = await i.guild.fetch_member(item["user"])
-        except discord.HTTPException: return await reply(i, "The submitter is no longer here.")
-        th = await private_thread(i.channel, f"partner-{i.user.name}-{owner.name}", [i.user, owner])
-        c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "listing": i.message.id, "last": time.time()}
-        save()
-        await th.send(f"{i.user.mention} {owner.mention}", allowed_mentions=USERS)
-        for part in chunks(f"{item['ad']}\n{item['link']}"): await th.send(part, allowed_mentions=NONE)
-        await reply(i, f"Thread created: {th.mention}")
+        feed = c["feeds"].setdefault(str(i.user.id), {"scores": {}, "seen": []})
+        feed["last"] = time.time()
+        if feed.get("next", 0) <= time.time(): feed["next"] = time.time() + 43200
+        newest = sorted(live(c), key=lambda x: x[1]["posted"], reverse=True)[:25]
+        await deliver(i, newest, "Here are the 25 latest servers. Your personal picks refresh every 12 hours.")
+
+class StarButtons(ui.View):
+    def __init__(self, gid):
+        super().__init__(timeout=300)
+        for n in range(1, 6):
+            b = ui.Button(label=f"{n} ⭐", style=discord.ButtonStyle.secondary)
+            b.callback = self.vote(gid, n)
+            self.add_item(b)
+    def vote(self, gid, n):
+        async def cb(i):
+            c = cfg(i.guild)
+            s = c["servers"].get(gid)
+            if not s: return await reply(i, "That server is no longer listed.")
+            c["ratings"].setdefault(gid, {})[str(i.user.id)] = n
+            learn(c, i.user.id, s["tags"], 2 if n >= 4 else -1 if n <= 2 else 0); save()
+            await i.response.edit_message(embed=box(f"You gave **{s['name']}** {n} ⭐"), view=None)
+        return cb
+
+async def ask_rating(i, gid):
+    s = cfg(i.guild)["servers"].get(gid)
+    if not s: return await reply(i, "That server isn't registered.")
+    if s["user"] == i.user.id: return await reply(i, "You can't rate your own server.")
+    await reply(i, f"Rate **{s['name']}**", view=StarButtons(gid))
+
+async def start_partner(i, gid):
+    await i.response.defer(ephemeral=True)
+    c = cfg(i.guild)
+    s = c["servers"].get(gid)
+    if not s or not s["ok"]: return await reply(i, "This server is no longer listed.")
+    if s["user"] == i.user.id: return await reply(i, "This is your own server.")
+    for tid, t in c["threads"].items():
+        if t.get("kind") == "chat" and t.get("server") == gid and t["user"] == i.user.id:
+            return await reply(i, f"You already have a thread: <#{tid}>")
+    try: owner = await i.guild.fetch_member(s["user"])
+    except discord.HTTPException: return await reply(i, "The submitter is no longer here.")
+    parent = await get_channel(i.guild, c.get("submitted"))
+    if not parent: return await reply(i, "Staff need to run /submitted first.")
+    th = await private_thread(parent, f"partner-{i.user.name}-{owner.name}", [i.user, owner])
+    c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "server": gid, "last": time.time()}
+    learn(c, i.user.id, s["tags"], 3); save()
+    await th.send(f"{i.user.mention} {owner.mention}", allowed_mentions=USERS)
+    for part in chunks(f"{s['ad']}\n{s['link']}"): await th.send(part, allowed_mentions=NONE)
+    await reply(i, f"Thread created: {th.mention}")
+
+class SrvButton(ui.DynamicItem[ui.Button], template=r"srv:(?P<act>partner|rate):(?P<gid>\d+)"):
+    def __init__(self, act, gid):
+        partner = act == "partner"
+        super().__init__(ui.Button(label="Partner" if partner else "Rate", emoji="🤝" if partner else "⭐",
+                                   style=discord.ButtonStyle.primary if partner else discord.ButtonStyle.secondary,
+                                   custom_id=f"srv:{act}:{gid}"))
+        self.act, self.gid = act, gid
+    @classmethod
+    async def from_custom_id(cls, i, item, match): return cls(match["act"], match["gid"])
+    async def callback(self, i):
+        if self.act == "partner": await start_partner(i, self.gid)
+        else: await ask_rating(i, self.gid)
 
 # ---------------- partnership requests ----------------
 class SubmitAdButton(ui.View):
@@ -138,27 +316,27 @@ class SubmitAdButton(ui.View):
             return await reply(i, "I couldn't create the thread. Check my permissions.")
         c["threads"][str(th.id)] = {"kind": "ad", "user": i.user.id, "stage": "ad"}
         save()
-        await th.send(f"{i.user.mention} Send your ad here.\n-# We do not partner with NSFW servers or stores.", allowed_mentions=USERS)
+        await th.send(i.user.mention, embed=box("Send your ad here.\n-# We do not partner with NSFW servers or stores."), allowed_mentions=USERS)
         await reply(i, f"Continue here: {th.mention}")
 
 async def partner_step(msg, t):
     c = cfg(msg.guild)
     if msg.author.id != t["user"]: return
     if t["stage"] == "ad":
-        if not await valid_invite(msg.content):
-            return await msg.channel.send("Please send your ad with a valid Discord invite link.")
+        if not (INVITE.search(msg.content) and await find_invite(msg.content)):
+            return await msg.channel.send(embed=box("Please send your ad with a valid Discord invite link."))
         t["ad"], t["stage"] = msg.content, "shot"; save()
         for part in chunks(c["our_ad"]): await msg.channel.send(part, allowed_mentions=NONE)
-        await msg.channel.send(f"Send a screenshot of our ad posted in your server, with the valid ping, in this thread. Requirements: <#{c['req']}>")
+        await msg.channel.send(embed=box(f"Send a screenshot of our ad posted in your server, with the valid ping, in this thread. Requirements: <#{c['req']}>"))
     elif t["stage"] == "shot" and any((a.content_type or "").startswith("image/") for a in msg.attachments):
         role = msg.guild.get_role(c["pm"])
         if not role or not role.members:
-            return await msg.channel.send("No partnership manager is available. Please contact staff.")
+            return await msg.channel.send(embed=box("No partnership manager is available. Please contact staff."))
         t["stage"] = "review"; save()
         for m in role.members:
             try: await msg.channel.add_user(m)
             except discord.HTTPException: pass
-        await msg.channel.send(f"{role.mention} Are the ad, screenshot and ping valid?", view=Review(), allowed_mentions=PING_ROLES)
+        await msg.channel.send(role.mention, embed=box("Are the ad, screenshot and ping valid?"), view=Review(), allowed_mentions=PING_ROLES)
 
 def pm_check(i):
     t = cfg(i.guild)["threads"].get(str(i.channel.id))
@@ -169,11 +347,11 @@ async def deny(i, reason):
     t = pm_check(i)
     if not t: return await reply(i, "You can't review this, or it was already handled.")
     t["stage"] = "done"; save()
-    await i.response.send_message("Request denied.", ephemeral=True)
+    await reply(i, "Request denied.")
     text = f"Your ad has been denied because of ({reason})"
-    try: await (await bot.fetch_user(t["user"])).send(text, allowed_mentions=NONE)
-    except discord.HTTPException: await i.channel.send(f"<@{t['user']}> {text}", allowed_mentions=USERS)
-    await i.channel.send(f"❌ Denied by {i.user.mention}: {reason}", allowed_mentions=NONE)
+    try: await (await bot.fetch_user(t["user"])).send(embed=box(text))
+    except discord.HTTPException: await i.channel.send(f"<@{t['user']}>", embed=box(text), allowed_mentions=USERS)
+    await i.channel.send(embed=box(f"❌ Denied by {i.user.mention}: {reason}"))
     cfg(i.guild)["threads"].pop(str(i.channel.id), None); save()
     await close(i.channel)
 
@@ -199,18 +377,18 @@ class Review(ui.View):
         await i.response.defer()
         ch = await get_channel(i.guild, c["partnerships"])
         try:
-            sent = [await ch.send(p, allowed_mentions=NONE) for p in chunks(t["ad"])]
+            sent = [await ch.send(embed=box(t["ad"]))]
         except (discord.HTTPException, AttributeError):
             t["stage"] = "review"
             return await reply(i, "I couldn't post in the partnerships channel.")
         c["counts"].append({"user": i.user.id, "n": 1, "time": time.time(), "msg": sent[0].id})
-        await i.channel.send(f"✅ Accepted by {i.user.mention}", allowed_mentions=NONE)
+        await i.channel.send(embed=box(f"✅ Accepted by {i.user.mention}"))
         c["threads"].pop(str(i.channel.id), None); save()
         await close(i.channel)
     @ui.button(label="Deny", style=discord.ButtonStyle.danger, custom_id="ad_no")
     async def no(self, i, _):
         if not pm_check(i): return await reply(i, "You can't review this.")
-        await i.response.send_message("Why?", view=ReasonMenu(), ephemeral=True)
+        await reply(i, "Why?", view=ReasonMenu())
 
 # ---------------- tickets ----------------
 class CloseButton(ui.View):
@@ -219,7 +397,7 @@ class CloseButton(ui.View):
     async def go(self, i, _):
         c = cfg(i.guild); t = c["threads"].get(str(i.channel.id))
         if not is_staff(i.user) and (not t or t["user"] != i.user.id): return await reply(i, "Not allowed.")
-        await i.response.send_message("Ticket closed.")
+        await i.response.send_message(embed=box("Ticket closed."))
         c["threads"].pop(str(i.channel.id), None); save()
         await close(i.channel)
 
@@ -236,7 +414,7 @@ def ticket_view(label="Open Ticket", color=discord.ButtonStyle.primary):
         staff = set(role.members if role else []) | {m for m in i.guild.members if is_admin(m) and not m.bot}
         th = await private_thread(i.channel, f"ticket-{i.user.name}", [i.user, *staff])
         c["threads"][str(th.id)] = {"kind": "ticket", "user": i.user.id}; save()
-        await th.send(f"{i.user.mention} Staff will be with you soon.", view=CloseButton(), allowed_mentions=USERS)
+        await th.send(i.user.mention, embed=box("Staff will be with you soon."), view=CloseButton(), allowed_mentions=USERS)
         await reply(i, f"Ticket created: {th.mention}")
     b.callback = go
     view.add_item(b)
@@ -253,7 +431,7 @@ class LoaForm(ui.Modal, title="Leave of absence"):
         admins = [m for m in i.guild.members if is_admin(m) and not m.bot]
         th = await private_thread(i.channel, f"loa-{i.user.name}", admins)
         cfg(i.guild)["loa"][str(th.id)] = {"user": i.user.id, "days": int(self.days.value), "channel": i.channel.id}; save()
-        e = discord.Embed(title="🏖️ LOA request", color=0x6C4CF1, description=f"{i.user.mention}\n**Days:** {self.days.value}\n**Reason:** {self.why.value}")
+        e = discord.Embed(title="🏖️ LOA request", color=BLUE, description=f"{i.user.mention}\n**Days:** {self.days.value}\n**Reason:** {self.why.value}")
         await th.send(embed=e, view=LoaReview())
         await reply(i, "Your request has been sent.")
 
@@ -270,10 +448,10 @@ async def decide(i, ok):
     save()
     await i.response.defer()
     text = f"Your LOA request for {r['days']} day(s) has been {'accepted ✅' if ok else 'denied ❌'}."
-    try: await (await bot.fetch_user(r["user"])).send(text)
+    try: await (await bot.fetch_user(r["user"])).send(embed=box(text))
     except discord.HTTPException:
         ch = await get_channel(i.guild, r["channel"])
-        if ch: await ch.send(f"<@{r['user']}> {text}", allowed_mentions=USERS)
+        if ch: await ch.send(f"<@{r['user']}>", embed=box(text), allowed_mentions=USERS)
     await i.channel.delete()
 
 class LoaReview(ui.View):
@@ -284,9 +462,11 @@ class LoaReview(ui.View):
     async def no(self, i, _): await decide(i, False)
 
 # ---------------- bot ----------------
+PUBLIC = {"rate", "unrate", "ratelb"}
+
 class AdminTree(app_commands.CommandTree):
     async def interaction_check(self, i):
-        if i.guild and is_admin(i.user): return True
+        if i.guild and (is_admin(i.user) or i.command.name in PUBLIC): return True
         await reply(i, "Administrators only.")
         return False
 
@@ -299,13 +479,14 @@ class Bot(discord.Client):
         self.spam = defaultdict(deque)
         self.locks = defaultdict(asyncio.Lock)
     async def setup_hook(self):
-        for v in (RegisterButton(), PartnerButton(), SubmitAdButton(), Review(), CloseButton(), ticket_view(), LoaButton(), LoaReview()):
+        self.add_dynamic_items(SrvButton)
+        for v in (RegisterButton(), BrowsePanel(), SubmitAdButton(), Review(), CloseButton(), ticket_view(), LoaButton(), LoaReview()):
             self.add_view(v)
         for cmd in self.tree.get_commands():
-            cmd.default_permissions = discord.Permissions(administrator=True)
+            if cmd.name not in PUBLIC: cmd.default_permissions = discord.Permissions(administrator=True)
             cmd.guild_only = True
         await self.tree.sync()
-        closer.start(); weekly.start()
+        closer.start(); weekly.start(); picks.start(); check_links.start()
 
 bot = Bot()
 tree = bot.tree
@@ -332,7 +513,7 @@ async def unlock(i, channel: discord.TextChannel = None):
 @tree.command(description="Keep a message at the bottom of this channel")
 async def sticky(i, message: app_commands.Range[str, 1, 2000]):
     await i.response.defer(ephemeral=True)
-    m = await i.channel.send(message)
+    m = await i.channel.send(embed=box(message))
     cfg(i.guild)["sticky"][str(i.channel.id)] = {"text": message, "msg": m.id}; save()
     await reply(i, "Sticky set.")
 
@@ -387,36 +568,72 @@ async def disallowlink(i):
     save(); await reply(i, "Links are blocked here.")
 
 @tree.command(description="Post a ticket panel")
-@app_commands.describe(color="Hex code for the side bar, like #6C4CF1")
 @app_commands.choices(button_color=[app_commands.Choice(name=n, value=v) for n, v in (("blue", 1), ("grey", 2), ("green", 3), ("red", 4))])
-async def ticket(i, text: app_commands.Range[str, 1, 4000], color: str, button_text: app_commands.Range[str, 1, 80], button_color: int = 1):
-    try: col = discord.Color(int(color.lstrip("#"), 16)); assert col.value <= 0xFFFFFF
-    except (ValueError, AssertionError): return await reply(i, "Use a hex color like #6C4CF1.")
+async def ticket(i, text: app_commands.Range[str, 1, 4000], button_text: app_commands.Range[str, 1, 80], button_color: int = 1):
     await i.response.defer(ephemeral=True)
     await allow_threads(i.channel)
-    await i.channel.send(embed=discord.Embed(description=text.replace("\\n", "\n"), color=col), view=ticket_view(button_text, discord.ButtonStyle(button_color)))
+    await i.channel.send(embed=box(text.replace("\\n", "\n")), view=ticket_view(button_text, discord.ButtonStyle(button_color)))
     await reply(i, "Ticket panel posted.")
 
 @tree.command(description="Post the Register a Server panel")
 async def submit(i):
-    e = discord.Embed(title="🌐 Server Submission", color=0x6C4CF1, description="Looking to promote your Discord server?\n\nPress **Register a Server** below and send us your server's ad along with its invite link.\n-# There's no limit on how many listings you can submit.")
     await i.response.defer(ephemeral=True)
-    await i.channel.send(embed=e, view=RegisterButton())
+    await i.channel.send(embed=box("Looking to promote your Discord server?\n\nPress **Register a Server** below and send us your ad with an invite link that never expires.\n-# There's no limit on how many servers you can register.", title="🌐 Server Submission"), view=RegisterButton())
     await reply(i, "Panel posted.")
 
-@tree.command(description="Make this the listings channel and lock it")
+@tree.command(description="Post the Browse and Explore panel here")
 async def submitted(i):
     await i.response.defer(ephemeral=True)
     await allow_threads(i.channel, lock=True)
     cfg(i.guild)["submitted"] = i.channel.id; save()
-    await reply(i, "Listings will appear here.")
+    await i.channel.send(embed=box("Find your perfect server. Browse with your own filters, or explore the latest ones.", title="🔎 Find a Server"), view=BrowsePanel())
+    await reply(i, "Panel posted.")
+
+class SayForm(ui.Modal, title="Say"):
+    text = ui.TextInput(label="Your message", style=discord.TextStyle.paragraph, max_length=4000)
+    async def on_submit(self, i):
+        await i.response.defer(ephemeral=True)
+        await i.channel.send(embed=box(self.text.value))
+        await reply(i, "Posted.")
+
+@tree.command(description="Post your text in a box")
+async def say(i):
+    await i.response.send_modal(SayForm())
+
+async def lookup(i, link):
+    inv = await find_invite(link)
+    gid = str(inv.guild.id) if inv else None
+    return gid if gid in cfg(i.guild)["servers"] else None
+
+@tree.command(description="Rate a registered server")
+async def rate(i, link: str):
+    await i.response.defer(ephemeral=True)
+    gid = await lookup(i, link)
+    if not gid: return await reply(i, "That server isn't registered.")
+    await ask_rating(i, gid)
+
+@tree.command(description="Remove your rating")
+async def unrate(i, link: str):
+    await i.response.defer(ephemeral=True)
+    gid = await lookup(i, link)
+    c = cfg(i.guild)
+    if not gid or not c["ratings"].get(gid, {}).pop(str(i.user.id), None): return await reply(i, "You haven't rated that server.")
+    save(); await reply(i, "Your rating was removed.")
+
+@tree.command(description="Best rated servers (3 ratings minimum)")
+async def ratelb(i):
+    c = cfg(i.guild)
+    rows = [(*stars(c, g), v["name"]) for g, v in live(c) if stars(c, g)[1] >= 3]
+    rows.sort(key=lambda r: (-r[0], -r[1]))
+    text = "\n".join(f"**{n}.** {name}: {avg:.1f} ⭐ ({count})" for n, (avg, count, name) in enumerate(rows[:10], 1))
+    await i.response.send_message(embed=box(text or "No server has 3 ratings yet.", title="🏆 Best rated servers"))
 
 @tree.command(description="Post the Partner with us panel")
 async def partner(i, pm_role: discord.Role, partnerships: discord.TextChannel):
     await i.response.defer(ephemeral=True)
     c = cfg(i.guild); c["pm"], c["partnerships"] = pm_role.id, partnerships.id; save()
     await allow_threads(i.channel)
-    await i.channel.send(embed=discord.Embed(description="# Partner with us", color=0x6C4CF1), view=SubmitAdButton())
+    await i.channel.send(embed=box("# Partner with us"), view=SubmitAdButton())
     await reply(i, "Panel posted. Make sure /ad is set up too.")
 
 class AdForm(ui.Modal, title="Our server ad"):
@@ -440,7 +657,7 @@ async def quota(i, links: app_commands.Range[int, 1, 1000], role: discord.Role, 
 async def loa(i):
     await i.response.defer(ephemeral=True)
     await allow_threads(i.channel)
-    await i.channel.send(embed=discord.Embed(description="## 🏖️ Request a leave of absence", color=0x6C4CF1), view=LoaButton())
+    await i.channel.send(embed=discord.Embed(description="## 🏖️ Request a leave of absence", color=BLUE), view=LoaButton())
     await reply(i, "Panel posted.")
 
 # ---------------- events ----------------
@@ -457,7 +674,7 @@ async def moderate(msg):
     if not bad: return False
     try:
         await msg.delete()
-        await ch.send(f"{m.mention}, {bad}", delete_after=5, allowed_mentions=USERS)
+        await ch.send(m.mention, embed=box(bad.capitalize()), delete_after=5, allowed_mentions=USERS)
     except discord.HTTPException: pass
     return True
 
@@ -482,7 +699,7 @@ async def on_message(msg):
         if msg.channel.id == c.get("partnerships") and links:
             c["counts"].append({"user": msg.author.id, "n": links, "time": time.time(), "msg": msg.id}); save()
     s = c["sticky"].get(str(msg.channel.id))
-    if s and msg.id != s["msg"] and not (msg.author == bot.user and msg.content == s["text"]):
+    if s and msg.id != s["msg"] and not (msg.author == bot.user and msg.embeds and msg.embeds[0].description == s["text"]):
         lk = bot.locks[msg.channel.id]
         if lk.locked(): return
         async with lk:
@@ -491,7 +708,7 @@ async def on_message(msg):
             if not s: return
             try: await msg.channel.get_partial_message(s["msg"]).delete()
             except discord.HTTPException: pass
-            s["msg"] = (await msg.channel.send(s["text"])).id; save()
+            s["msg"] = (await msg.channel.send(embed=box(s["text"]))).id; save()
 
 @bot.event
 async def on_message_edit(before, after):
@@ -502,27 +719,31 @@ async def on_raw_message_delete(p):
     if not p.guild_id: return
     c = cfg(discord.Object(p.guild_id))
     c["counts"] = [x for x in c["counts"] if x["msg"] != p.message_id]
-    c["listings"].pop(str(p.message_id), None); save()
+    save()
 
 @bot.event
 async def on_member_join(m):
     w = cfg(m.guild)["welcome"]
     ch = m.guild.get_channel(w.get("channel", 0))
-    if ch: await ch.send(w["text"].replace("(user)", m.mention), allowed_mentions=USERS)
+    if ch: await ch.send(m.mention, embed=box(w["text"].replace("(user)", m.mention)), allowed_mentions=USERS)
 
 @bot.event
 async def on_raw_member_remove(p):
     guild = bot.get_guild(p.guild_id)
     if not guild: return
     c = cfg(guild)
-    for mid, item in list(c["listings"].items()):
-        if item["user"] != p.user.id: continue
-        ch = await get_channel(guild, item["channel"])
-        if ch:
-            try: await ch.get_partial_message(int(mid)).delete()
-            except discord.HTTPException: pass
-        c["listings"].pop(mid, None)
+    for gid, item in list(c["servers"].items()):
+        if item["user"] == p.user.id:
+            c["servers"].pop(gid); c["ratings"].pop(gid, None)
+    c["feeds"].pop(str(p.user.id), None)
     save()
+
+@bot.event
+async def on_interaction(i):
+    # any button or menu press keeps a member's daily picks active
+    if i.guild and i.type == discord.InteractionType.component:
+        feed = cfg(i.guild)["feeds"].get(str(i.user.id))
+        if feed: feed["last"] = time.time(); save()
 
 # ---------------- timers ----------------
 def monday():
@@ -534,7 +755,7 @@ async def closer():
     for guild in bot.guilds:
         c = cfg(guild)
         for tid, t in list(c["threads"].items()):
-            if t["kind"] == "chat" and time.time() - t["last"] >= 86400:
+            if t["kind"] == "chat" and time.time() - t["last"] >= 129600:
                 th = await get_channel(guild, int(tid))
                 if th: await close(th)
                 c["threads"].pop(tid, None); save()
@@ -551,11 +772,38 @@ async def weekly():
                 if any(l["user"] == m.id and l["start"] < end and l["end"] > start for l in c["leaves"]): continue
                 n = sum(x["n"] for x in c["counts"] if x["user"] == m.id and start <= x["time"] < end)
                 if n < q["links"]:
-                    await ch.send(f"⚠️ Strike: {m.mention} posted {n}/{q['links']} links last week.", allowed_mentions=USERS)
+                    await ch.send(m.mention, embed=box(f"⚠️ Strike: {m.mention} posted {n}/{q['links']} links last week."), allowed_mentions=USERS)
         q["week"] = end
         c["counts"] = [x for x in c["counts"] if x["time"] >= end]
         save()
 
+@tasks.loop(minutes=10)
+async def picks():
+    for guild in bot.guilds:
+        c = cfg(guild)
+        for uid, feed in list(c["feeds"].items()):
+            now = time.time()
+            if "next" not in feed or now < feed["next"] or now - feed["last"] > 172800: continue
+            try:
+                member = await guild.fetch_member(int(uid))
+                await show(guild, member, recommend(c, member.id), "Here are today's best picks for you to find your perfect server.")
+            except discord.HTTPException: pass
+            feed["next"] = now + 43200; save()
+
+@tasks.loop(hours=6)
+async def check_links():
+    for guild in bot.guilds:
+        for s in list(cfg(guild)["servers"].values()):
+            try:
+                inv = await bot.fetch_invite(s["code"])
+                s["ok"], s["members"] = True, inv.approximate_member_count or s["members"]
+            except discord.NotFound: s["ok"] = False
+            except discord.HTTPException: pass
+            await asyncio.sleep(2)
+        save()
+
+@picks.before_loop
+@check_links.before_loop
 @closer.before_loop
 @weekly.before_loop
 async def ready(): await bot.wait_until_ready()
