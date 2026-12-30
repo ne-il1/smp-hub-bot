@@ -1,4 +1,4 @@
-import os, re, json, time, heapq, asyncio, datetime as dt
+import io, os, re, json, time, heapq, asyncio, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import discord
@@ -111,26 +111,27 @@ def card(c, gid, s):
     view.add_item(SrvButton("rate", gid))
     return e, view
 
-async def show(guild, member, picks, footer):
-    """Refreshes the member's own private thread with these servers."""
+async def show(guild, member, picks, footer, key="thread"):
+    """key "thread" holds searches, key "daily" holds the personal feed."""
     c = cfg(guild)
     async with bot.locks[f"feed{member.id}"]:
         feed = c["feeds"].setdefault(str(member.id), {"scores": {}, "seen": [], "last": time.time()})
-        th = await get_channel(guild, feed.get("thread"))
+        th = await get_channel(guild, feed.get(key))
         if th is None:
             parent = await get_channel(guild, c.get("submitted"))
             if parent is None: return None
-            th = await private_thread(parent, f"servers-{member.name}", [member])
-            feed["thread"] = th.id
+            name = f"personalfeed({member.name})" if key == "daily" else f"servers-{member.name}"
+            th = await private_thread(parent, name, [member])
+            feed[key] = th.id
         else:
             if th.archived: await th.edit(archived=False)
             try: await th.purge(limit=60, check=lambda m: m.author == bot.user)
             except discord.HTTPException: pass
-        for gid, s in picks:
+        for gid, s in reversed(picks):   # best match is sent last
             e, view = card(c, gid, s)
             await th.send(embed=e, view=view)
         await th.send(embed=box(footer if picks else "No servers found yet."))
-        feed["seen"] = [g for g, _ in picks]
+        if key == "daily": feed["seen"] = [g for g, _ in picks]
         save()
         return th
 
@@ -227,19 +228,32 @@ class BrowseMenu(ui.View):
         await i.response.defer(ephemeral=True)
         await deliver(i, search(c, self.tags, self.sort, 0), "Here are the servers you asked for.")
 
+FIND_COOLDOWN = {}
+
+async def cooling(i):
+    key, now = (i.guild.id, i.user.id), time.monotonic()
+    left = FIND_COOLDOWN.get(key, 0) - now
+    if left > 0:
+        await reply(i, f"Please wait {int(left) + 1} seconds.")
+        return True
+    FIND_COOLDOWN[key] = now + 20
+    return False
+
 class BrowsePanel(ui.View):
     def __init__(self): super().__init__(timeout=None)
     @ui.button(label="Browse Servers", emoji="🔎", style=discord.ButtonStyle.primary, custom_id="browse")
-    async def browse(self, i, _): await reply(i, "Tell me what you're looking for.", view=BrowseMenu())
+    async def browse(self, i, _):
+        if await cooling(i): return
+        await reply(i, "Tell me what you're looking for.", view=BrowseMenu())
     @ui.button(label="Explore", emoji="🧭", style=discord.ButtonStyle.success, custom_id="explore")
     async def explore(self, i, _):
+        if await cooling(i): return
         await i.response.defer(ephemeral=True)
         c = cfg(i.guild)
         feed = c["feeds"].setdefault(str(i.user.id), {"scores": {}, "seen": []})
         feed["last"] = time.time()
-        if feed.get("next", 0) <= time.time(): feed["next"] = time.time() + 43200
         newest = sorted(live(c), key=lambda x: x[1]["posted"], reverse=True)[:25]
-        await deliver(i, newest, "Here are the 25 latest servers. Your personal picks refresh every 12 hours.")
+        await deliver(i, newest, "Here are the 25 latest servers. Your personal picks are in your personalfeed thread.")
 
 class StarButtons(ui.View):
     def __init__(self, gid):
@@ -398,6 +412,9 @@ class CloseButton(ui.View):
         c = cfg(i.guild); t = c["threads"].get(str(i.channel.id))
         if not is_staff(i.user) and (not t or t["user"] != i.user.id): return await reply(i, "Not allowed.")
         await i.response.send_message(embed=box("Ticket closed."))
+        if t and is_admin(i.user) and t["user"] != i.user.id:
+            try: await (await bot.fetch_user(t["user"])).send(embed=box(f"Your ticket in **{i.guild.name}** has been closed."))
+            except discord.HTTPException: pass
         c["threads"].pop(str(i.channel.id), None); save()
         await close(i.channel)
 
@@ -462,7 +479,7 @@ class LoaReview(ui.View):
     async def no(self, i, _): await decide(i, False)
 
 # ---------------- bot ----------------
-PUBLIC = {"rate", "unrate", "ratelb"}
+PUBLIC = {"rate", "unrate", "ratelb", "quota", "quotalb"}
 
 class AdminTree(app_commands.CommandTree):
     async def interaction_check(self, i):
@@ -486,7 +503,7 @@ class Bot(discord.Client):
             if cmd.name not in PUBLIC: cmd.default_permissions = discord.Permissions(administrator=True)
             cmd.guild_only = True
         await self.tree.sync()
-        closer.start(); weekly.start(); picks.start(); check_links.start()
+        closer.start(); weekly.start(); picks.start(); check_links.start(); reminders.start()
 
 bot = Bot()
 tree = bot.tree
@@ -647,11 +664,69 @@ class AdForm(ui.Modal, title="Our server ad"):
 async def ad(i, requirements: discord.TextChannel):
     await i.response.send_modal(AdForm(requirements.id))
 
-@tree.command(description="Set the weekly link quota")
-async def quota(i, links: app_commands.Range[int, 1, 1000], role: discord.Role, channel: discord.TextChannel):
+@tree.command(description="Set the weekly partnership and message quota")
+async def quotasetup(i, partnerships: app_commands.Range[int, 0, 1000], messages: app_commands.Range[int, 0, 100000],
+                     message_channel: discord.TextChannel, role: discord.Role, strike_channel: discord.TextChannel,
+                     partnership_channel: discord.TextChannel = None):
     c = cfg(i.guild)
-    c["quota"] = {"links": links, "role": role.id, "channel": channel.id, "week": monday().timestamp(), "since": time.time()}; save()
-    await reply(i, f"{role.name} needs {links} links per week. The first full week counted starts next Monday.")
+    if partnership_channel: c["partnerships"] = partnership_channel.id
+    if not c.get("partnerships"): return await reply(i, "Please also choose the partnership_channel.")
+    c["quota"] = {"links": partnerships, "messages": messages, "msg_channel": message_channel.id, "role": role.id,
+                  "channel": strike_channel.id, "week": monday().timestamp(), "since": time.time()}; save()
+    await reply(i, f"{role.name} needs {partnerships} partnerships and {messages} messages in {message_channel.mention} per week. Strikes start with the first full week.")
+
+@tree.command(description="See your progress on this week's quota")
+async def quota(i):
+    c = cfg(i.guild); q = c["quota"]
+    if not q: return await reply(i, "No quota has been set up yet.")
+    if not is_admin(i.user) and not any(r.id == q["role"] for r in i.user.roles): return await reply(i, "You don't have a quota.")
+    start = monday()
+    links = sum(x["n"] for x in c["counts"] if x["user"] == i.user.id and x["time"] >= start.timestamp())
+    sent = c.get("msgs", {}).get(str(int(start.timestamp())), {}).get(str(i.user.id), 0)
+    end = int((start + dt.timedelta(days=7)).timestamp())
+    await reply(i, f"**Your weekly quota**\n🤝 Partnerships: {links}/{q['links']}\n💬 Messages: {sent}/{q.get('messages', 0)}\n⏳ Week ends <t:{end}:R> (<t:{end}:F>)")
+
+def progress(c, uid, start, end):
+    links = sum(x["n"] for x in c["counts"] if x["user"] == uid and start <= x["time"] < end)
+    return links, c.get("msgs", {}).get(str(int(start)), {}).get(str(uid), 0)
+
+def excused(c, uid, start, end):
+    return any(l["user"] == uid and l["start"] < end and l["end"] > start for l in c["leaves"])
+
+@tree.command(description="This week's most active staff")
+async def quotalb(i):
+    c = cfg(i.guild); q = c["quota"]
+    if not q: return await reply(i, "No quota has been set up yet.")
+    role = i.guild.get_role(q["role"])
+    if not role or not (is_admin(i.user) or role in i.user.roles): return await reply(i, "This is for staff only.")
+    start = monday(); end = (start + dt.timedelta(days=7)).timestamp()
+    rows = sorted(((*progress(c, m.id, start.timestamp(), end), m.id) for m in role.members if not m.bot), reverse=True)[:10]
+    text = "\n".join(f"**{n}.** <@{uid}>: {l} partnerships, {sent} messages" for n, (l, sent, uid) in enumerate(rows, 1))
+    await reply(i, "**🏆 Staff this week**\n" + (text or "No staff found."))
+
+strikes = app_commands.Group(name="strikes", description="View or remove staff strikes")
+
+@strikes.command(name="view", description="See a member's strikes")
+async def strike_view(i, member: discord.Member):
+    mine = [x for x in cfg(i.guild).get("strikes", []) if x["user"] == member.id]
+    text = "\n".join(f"**{n}.** <t:{int(x['time'])}:D>: {x['reason']}" for n, x in enumerate(mine, 1))
+    await reply(i, (f"{member.mention} has {len(mine)} strike(s).\n{text}")[:4000])
+
+@strikes.command(name="remove", description="Remove one strike, using its number from /strikes view")
+async def strike_remove(i, member: discord.Member, number: app_commands.Range[int, 1]):
+    c = cfg(i.guild)
+    mine = [x for x in c.get("strikes", []) if x["user"] == member.id]
+    if number > len(mine): return await reply(i, "That strike doesn't exist.")
+    c["strikes"].remove(mine[number - 1]); save()
+    await reply(i, f"Strike {number} removed from {member.mention}.")
+
+tree.add_command(strikes)
+
+@tree.command(description="Get a private copy of this server's bot data")
+async def backup(i):
+    data = json.dumps({str(i.guild.id): cfg(i.guild)}).encode("utf-8")
+    await reply(i, "Here is your backup. Keep it private and never upload it to a public GitHub.",
+                file=discord.File(io.BytesIO(data), filename="data.json"))
 
 @tree.command(description="Post the leave of absence panel")
 async def loa(i):
@@ -678,26 +753,8 @@ async def moderate(msg):
     except discord.HTTPException: pass
     return True
 
-@bot.event
-async def on_message(msg):
-    if not msg.guild or msg.author.bot and msg.author != bot.user: return
+async def restick(msg):
     c = cfg(msg.guild)
-    if msg.author != bot.user:
-        if isinstance(msg.author, discord.Member) and not is_staff(msg.author):
-            q = bot.spam[(msg.guild.id, msg.author.id)]
-            now = time.monotonic(); q.append(now)
-            while now - q[0] > 5: q.popleft()
-            if len(q) > 3:
-                q.clear()
-                try: await msg.author.timeout(dt.timedelta(minutes=5), reason="Spam")
-                except discord.HTTPException: pass
-        if await moderate(msg): return
-        t = c["threads"].get(str(msg.channel.id))
-        if t and t["kind"] == "chat": t["last"] = time.time(); save()
-        if t and t["kind"] == "ad": await partner_step(msg, t)
-        links = len(LINK.findall(msg.content))
-        if msg.channel.id == c.get("partnerships") and links:
-            c["counts"].append({"user": msg.author.id, "n": links, "time": time.time(), "msg": msg.id}); save()
     s = c["sticky"].get(str(msg.channel.id))
     if s and msg.id != s["msg"] and not (msg.author == bot.user and msg.embeds and msg.embeds[0].description == s["text"]):
         lk = bot.locks[msg.channel.id]
@@ -709,6 +766,33 @@ async def on_message(msg):
             try: await msg.channel.get_partial_message(s["msg"]).delete()
             except discord.HTTPException: pass
             s["msg"] = (await msg.channel.send(embed=box(s["text"]))).id; save()
+
+@bot.event
+async def on_message(msg):
+    if not msg.guild: return
+    if msg.author.bot and msg.author != bot.user: return await restick(msg)
+    c = cfg(msg.guild)
+    if msg.author != bot.user:
+        if isinstance(msg.author, discord.Member) and not is_staff(msg.author):
+            q = bot.spam[(msg.guild.id, msg.author.id)]
+            now = time.monotonic(); q.append(now)
+            while now - q[0] > 5: q.popleft()
+            if len(q) > 3:
+                q.clear()
+                try: await msg.author.timeout(dt.timedelta(minutes=5), reason="Spam")
+                except discord.HTTPException: pass
+        if await moderate(msg): return
+        q = c["quota"]
+        if q and msg.channel.id == q.get("msg_channel") and any(r.id == q["role"] for r in getattr(msg.author, "roles", [])):
+            week = c.setdefault("msgs", {}).setdefault(str(int(monday().timestamp())), {})
+            week[str(msg.author.id)] = week.get(str(msg.author.id), 0) + 1; save()
+        t = c["threads"].get(str(msg.channel.id))
+        if t and t["kind"] == "chat": t["last"] = time.time(); save()
+        if t and t["kind"] == "ad": await partner_step(msg, t)
+        links = len(LINK.findall(msg.content))
+        if msg.channel.id == c.get("partnerships") and links:
+            c["counts"].append({"user": msg.author.id, "n": links, "time": time.time(), "msg": msg.id}); save()
+    await restick(msg)
 
 @bot.event
 async def on_message_edit(before, after):
@@ -726,6 +810,7 @@ async def on_member_join(m):
     w = cfg(m.guild)["welcome"]
     ch = m.guild.get_channel(w.get("channel", 0))
     if ch: await ch.send(m.mention, embed=box(w["text"].replace("(user)", m.mention)), allowed_mentions=USERS)
+    await daily(m.guild, m)
 
 @bot.event
 async def on_raw_member_remove(p):
@@ -766,29 +851,41 @@ async def weekly():
         c = cfg(guild); q = c["quota"]; end = monday()
         if not q or q["week"] >= end.timestamp(): continue
         start = (end - dt.timedelta(days=7)).timestamp(); end = end.timestamp()
+        msgs = c.get("msgs", {}).get(str(int(start)), {})
         role, ch = guild.get_role(q["role"]), guild.get_channel(q["channel"])
         if role and ch and q["since"] <= start:
             for m in role.members:
                 if any(l["user"] == m.id and l["start"] < end and l["end"] > start for l in c["leaves"]): continue
                 n = sum(x["n"] for x in c["counts"] if x["user"] == m.id and start <= x["time"] < end)
-                if n < q["links"]:
-                    await ch.send(m.mention, embed=box(f"⚠️ Strike: {m.mention} posted {n}/{q['links']} links last week."), allowed_mentions=USERS)
+                sent = msgs.get(str(m.id), 0)
+                if n < q["links"] or sent < q.get("messages", 0):
+                    c.setdefault("strikes", []).append({"user": m.id, "time": time.time(), "reason": f"{n}/{q['links']} partnerships, {sent}/{q.get('messages', 0)} messages"})
+                    save()
+                    await ch.send(m.mention, embed=box(f"⚠️ Strike: {m.mention} had {n}/{q['links']} partnerships and {sent}/{q.get('messages', 0)} messages last week."), allowed_mentions=USERS)
         q["week"] = end
         c["counts"] = [x for x in c["counts"] if x["time"] >= end]
+        c["msgs"] = {k: v for k, v in c.get("msgs", {}).items() if int(k) >= end}
         save()
 
-@tasks.loop(minutes=10)
+async def daily(guild, member):
+    c = cfg(guild)
+    if member.bot or not live(c) or not c.get("submitted"): return
+    feed = c["feeds"].setdefault(str(member.id), {"scores": {}, "seen": [], "last": time.time()})
+    try:
+        th = await show(guild, member, recommend(c, member.id), "Here are today's best picks for you to find your perfect server.", key="daily")
+    except discord.HTTPException: return
+    if th:
+        feed["next"] = time.time() + 43200; save()
+
+@tasks.loop(minutes=1)
 async def picks():
     for guild in bot.guilds:
         c = cfg(guild)
-        for uid, feed in list(c["feeds"].items()):
+        for member in list(guild.members):
+            feed = c["feeds"].get(str(member.id), {})
             now = time.time()
-            if "next" not in feed or now < feed["next"] or now - feed["last"] > 172800: continue
-            try:
-                member = await guild.fetch_member(int(uid))
-                await show(guild, member, recommend(c, member.id), "Here are today's best picks for you to find your perfect server.")
-            except discord.HTTPException: pass
-            feed["next"] = now + 43200; save()
+            due = now >= feed.get("next", 0) and now - feed.get("last", now) <= 172800
+            if "daily" not in feed or due: await daily(guild, member)
 
 @tasks.loop(hours=6)
 async def check_links():
@@ -802,6 +899,23 @@ async def check_links():
             await asyncio.sleep(2)
         save()
 
+@tasks.loop(minutes=10)
+async def reminders():
+    for guild in bot.guilds:
+        c = cfg(guild); q = c["quota"]
+        if not q: continue
+        week = monday(); start = week.timestamp(); end = (week + dt.timedelta(days=7)).timestamp()
+        role = guild.get_role(q["role"])
+        if not role or q["since"] > start or q.get("reminded") == start or time.time() < end - 86400: continue
+        q["reminded"] = start; save()
+        for m in role.members:
+            if m.bot or excused(c, m.id, start, end): continue
+            links, sent = progress(c, m.id, start, end)
+            if links >= q["links"] and sent >= q.get("messages", 0): continue
+            try: await m.send(embed=box(f"⏰ Your quota in **{guild.name}** ends <t:{int(end)}:R>.\n🤝 Partnerships: {links}/{q['links']}\n💬 Messages: {sent}/{q.get('messages', 0)}"))
+            except discord.HTTPException: pass
+
+@reminders.before_loop
 @picks.before_loop
 @check_links.before_loop
 @closer.before_loop
