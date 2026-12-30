@@ -61,8 +61,20 @@ async def private_thread(channel, name, members):
     return th
 
 async def close(thread):
-    try: await thread.edit(locked=True, archived=True)
-    except discord.HTTPException: pass
+    try:
+        await thread.edit(locked=True, archived=True)
+        return True
+    except discord.HTTPException:
+        return False
+
+async def delete_partnership_thread(thread):
+    try:
+        await thread.delete(reason="Partnership ticket closed")
+        return True
+    except discord.NotFound:
+        return True
+    except discord.HTTPException:
+        return False
 
 async def valid_invite(text, counts=False):
     m = INVITE.search(text)
@@ -292,9 +304,9 @@ async def start_partner(i, gid):
     parent = await get_channel(i.guild, c.get("submitted"))
     if not parent: return await reply(i, "Staff need to run /submitted first.")
     th = await private_thread(parent, f"partner-{i.user.name}-{owner.name}", [i.user, owner])
-    c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "server": gid, "last": time.time()}
+    c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "owner": owner.id, "server": gid, "last": time.time()}
     learn(c, i.user.id, s["tags"], 3); save()
-    await th.send(f"{i.user.mention} {owner.mention}", allowed_mentions=USERS)
+    await th.send(f"{i.user.mention} {owner.mention}", embed=box("Partnership ticket — either participant or staff can close this ticket."), view=CloseButton(), allowed_mentions=USERS)
     for part in chunks(f"{s['ad']}\n{s['link']}"): await th.send(part, allowed_mentions=NONE)
     await reply(i, f"Thread created: {th.mention}")
 
@@ -410,13 +422,27 @@ class CloseButton(ui.View):
     @ui.button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="close")
     async def go(self, i, _):
         c = cfg(i.guild); t = c["threads"].get(str(i.channel.id))
-        if not is_staff(i.user) and (not t or t["user"] != i.user.id): return await reply(i, "Not allowed.")
-        await i.response.send_message(embed=box("Ticket closed."))
+        if not t: return await reply(i, "This ticket is no longer active.")
+        allowed = is_staff(i.user) or t["user"] == i.user.id
+        if t["kind"] == "chat" and not allowed:
+            owner_id = t.get("owner")
+            if owner_id is None:
+                owner_id = c["servers"].get(t.get("server"), {}).get("user")
+            if owner_id is None:
+                try:
+                    allowed = any(m.id == i.user.id for m in await i.channel.fetch_members())
+                except discord.HTTPException: pass
+            else:
+                allowed = owner_id == i.user.id
+        if not allowed: return await reply(i, "Not allowed.")
+        await i.response.defer()
+        closed = await (delete_partnership_thread(i.channel) if t["kind"] == "chat" else close(i.channel))
+        if not closed: return await reply(i, "I couldn't close this ticket. Check my permissions.")
         if t and is_admin(i.user) and t["user"] != i.user.id:
             try: await (await bot.fetch_user(t["user"])).send(embed=box(f"Your ticket in **{i.guild.name}** has been closed."))
             except discord.HTTPException: pass
         c["threads"].pop(str(i.channel.id), None); save()
-        await close(i.channel)
+        await reply(i, "Ticket deleted." if t["kind"] == "chat" else "Ticket closed.")
 
 def ticket_view(label="Open Ticket", color=discord.ButtonStyle.primary):
     view = ui.View(timeout=None)
@@ -842,8 +868,8 @@ async def closer():
         for tid, t in list(c["threads"].items()):
             if t["kind"] == "chat" and time.time() - t["last"] >= 129600:
                 th = await get_channel(guild, int(tid))
-                if th: await close(th)
-                c["threads"].pop(tid, None); save()
+                if th is None or await delete_partnership_thread(th):
+                    c["threads"].pop(tid, None); save()
 
 @tasks.loop(minutes=10)
 async def weekly():
