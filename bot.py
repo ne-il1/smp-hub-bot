@@ -1,4 +1,4 @@
-import io, os, re, json, time, heapq, asyncio, datetime as dt
+import io, os, re, json, random, time, heapq, asyncio, datetime as dt
 from collections import defaultdict, deque
 from zoneinfo import ZoneInfo
 import discord
@@ -53,28 +53,28 @@ async def allow_threads(channel, lock=False):
     if lock: ow.send_messages = False
     await channel.set_permissions(channel.guild.default_role, overwrite=ow)
 
-async def private_thread(channel, name, members):
-    th = await channel.create_thread(name=name[:100], type=discord.ChannelType.private_thread, invitable=False)
+async def private_thread(channel, name, members, button=True):
+    th = await channel.create_thread(name=name[:100], type=discord.ChannelType.private_thread,
+                                     invitable=False, auto_archive_duration=10080)
     for m in members:
         try: await th.add_user(m)
         except discord.HTTPException: pass
+    if button: await th.send(embed=box("Press the button to close this thread."), view=CloseButton())
     return th
 
-async def close(thread):
-    try:
-        await thread.edit(locked=True, archived=True)
-        return True
-    except discord.HTTPException:
-        return False
+CLOSING = set()
 
-async def delete_partnership_thread(thread):
+async def close(thread):
+    """Warns everyone, waits 5 seconds, then deletes the thread."""
+    if thread.id in CLOSING: return
+    CLOSING.add(thread.id)
     try:
-        await thread.delete(reason="Partnership ticket closed")
-        return True
-    except discord.NotFound:
-        return True
-    except discord.HTTPException:
-        return False
+        try: await thread.send(embed=box("Closing in 5 seconds."))
+        except discord.HTTPException: pass
+        await asyncio.sleep(5)
+        await thread.delete()
+    except discord.HTTPException: pass
+    finally: CLOSING.discard(thread.id)
 
 async def valid_invite(text, counts=False):
     m = INVITE.search(text)
@@ -133,7 +133,7 @@ async def show(guild, member, picks, footer, key="thread"):
             parent = await get_channel(guild, c.get("submitted"))
             if parent is None: return None
             name = f"personalfeed({member.name})" if key == "daily" else f"servers-{member.name}"
-            th = await private_thread(parent, name, [member])
+            th = await private_thread(parent, name, [member], button=False)
             feed[key] = th.id
         else:
             if th.archived: await th.edit(archived=False)
@@ -142,7 +142,7 @@ async def show(guild, member, picks, footer, key="thread"):
         for gid, s in reversed(picks):   # best match is sent last
             e, view = card(c, gid, s)
             await th.send(embed=e, view=view)
-        await th.send(embed=box(footer if picks else "No servers found yet."))
+        await th.send(embed=box(footer if picks else "No servers found yet."), view=CloseButton())
         if key == "daily": feed["seen"] = [g for g, _ in picks]
         save()
         return th
@@ -304,9 +304,9 @@ async def start_partner(i, gid):
     parent = await get_channel(i.guild, c.get("submitted"))
     if not parent: return await reply(i, "Staff need to run /submitted first.")
     th = await private_thread(parent, f"partner-{i.user.name}-{owner.name}", [i.user, owner])
-    c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "owner": owner.id, "server": gid, "last": time.time()}
+    c["threads"][str(th.id)] = {"kind": "chat", "user": i.user.id, "server": gid, "last": time.time()}
     learn(c, i.user.id, s["tags"], 3); save()
-    await th.send(f"{i.user.mention} {owner.mention}", embed=box("Partnership ticket — either participant or staff can close this ticket."), view=CloseButton(), allowed_mentions=USERS)
+    await th.send(f"{i.user.mention} {owner.mention}", allowed_mentions=USERS)
     for part in chunks(f"{s['ad']}\n{s['link']}"): await th.send(part, allowed_mentions=NONE)
     await reply(i, f"Thread created: {th.mention}")
 
@@ -376,7 +376,7 @@ async def deny(i, reason):
     await reply(i, "Request denied.")
     text = f"Your ad has been denied because of ({reason})"
     try: await (await bot.fetch_user(t["user"])).send(embed=box(text))
-    except discord.HTTPException: await i.channel.send(f"<@{t['user']}>", embed=box(text), allowed_mentions=USERS)
+    except discord.HTTPException: await i.channel.parent.send(f"<@{t['user']}>", embed=box(text), allowed_mentions=USERS, delete_after=60)
     await i.channel.send(embed=box(f"❌ Denied by {i.user.mention}: {reason}"))
     cfg(i.guild)["threads"].pop(str(i.channel.id), None); save()
     await close(i.channel)
@@ -421,28 +421,14 @@ class CloseButton(ui.View):
     def __init__(self): super().__init__(timeout=None)
     @ui.button(label="Close", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="close")
     async def go(self, i, _):
-        c = cfg(i.guild); t = c["threads"].get(str(i.channel.id))
-        if not t: return await reply(i, "This ticket is no longer active.")
-        allowed = is_staff(i.user) or t["user"] == i.user.id
-        if t["kind"] == "chat" and not allowed:
-            owner_id = t.get("owner")
-            if owner_id is None:
-                owner_id = c["servers"].get(t.get("server"), {}).get("user")
-            if owner_id is None:
-                try:
-                    allowed = any(m.id == i.user.id for m in await i.channel.fetch_members())
-                except discord.HTTPException: pass
-            else:
-                allowed = owner_id == i.user.id
-        if not allowed: return await reply(i, "Not allowed.")
+        if not isinstance(i.channel, discord.Thread): return await reply(i, "This only works in a thread.")
+        if i.channel.id in CLOSING: return await reply(i, "Already closing.")
         await i.response.defer()
-        closed = await (delete_partnership_thread(i.channel) if t["kind"] == "chat" else close(i.channel))
-        if not closed: return await reply(i, "I couldn't close this ticket. Check my permissions.")
-        if t and is_admin(i.user) and t["user"] != i.user.id:
+        t = cfg(i.guild)["threads"].get(str(i.channel.id))
+        if t and t["kind"] == "ticket" and is_admin(i.user) and t["user"] != i.user.id:
             try: await (await bot.fetch_user(t["user"])).send(embed=box(f"Your ticket in **{i.guild.name}** has been closed."))
             except discord.HTTPException: pass
-        c["threads"].pop(str(i.channel.id), None); save()
-        await reply(i, "Ticket deleted." if t["kind"] == "chat" else "Ticket closed.")
+        await close(i.channel)
 
 def ticket_view(label="Open Ticket", color=discord.ButtonStyle.primary):
     view = ui.View(timeout=None)
@@ -457,7 +443,7 @@ def ticket_view(label="Open Ticket", color=discord.ButtonStyle.primary):
         staff = set(role.members if role else []) | {m for m in i.guild.members if is_admin(m) and not m.bot}
         th = await private_thread(i.channel, f"ticket-{i.user.name}", [i.user, *staff])
         c["threads"][str(th.id)] = {"kind": "ticket", "user": i.user.id}; save()
-        await th.send(i.user.mention, embed=box("Staff will be with you soon."), view=CloseButton(), allowed_mentions=USERS)
+        await th.send(i.user.mention, embed=box("Staff will be with you soon."), allowed_mentions=USERS)
         await reply(i, f"Ticket created: {th.mention}")
     b.callback = go
     view.add_item(b)
@@ -495,7 +481,7 @@ async def decide(i, ok):
     except discord.HTTPException:
         ch = await get_channel(i.guild, r["channel"])
         if ch: await ch.send(f"<@{r['user']}>", embed=box(text), allowed_mentions=USERS)
-    await i.channel.delete()
+    await close(i.channel)
 
 class LoaReview(ui.View):
     def __init__(self): super().__init__(timeout=None)
@@ -523,13 +509,13 @@ class Bot(discord.Client):
         self.locks = defaultdict(asyncio.Lock)
     async def setup_hook(self):
         self.add_dynamic_items(SrvButton)
-        for v in (RegisterButton(), BrowsePanel(), SubmitAdButton(), Review(), CloseButton(), ticket_view(), LoaButton(), LoaReview()):
+        for v in (RegisterButton(), BrowsePanel(), SubmitAdButton(), Review(), CloseButton(), ticket_view(), LoaButton(), LoaReview(), enter_view(), RerollView()):
             self.add_view(v)
         for cmd in self.tree.get_commands():
             if cmd.name not in PUBLIC: cmd.default_permissions = discord.Permissions(administrator=True)
             cmd.guild_only = True
         await self.tree.sync()
-        closer.start(); weekly.start(); picks.start(); check_links.start(); reminders.start()
+        closer.start(); weekly.start(); picks.start(); check_links.start(); reminders.start(); draws.start()
 
 bot = Bot()
 tree = bot.tree
@@ -599,16 +585,16 @@ async def list_words(i):
 tree.add_command(words)
 
 @tree.command(description="Allow links in this channel")
-async def allowlink(i):
-    c = cfg(i.guild)
-    if i.channel.id not in c["allowed"]: c["allowed"].append(i.channel.id)
-    save(); await reply(i, "Links are allowed here.")
+async def allowlink(i, category: discord.CategoryChannel = None):
+    c = cfg(i.guild); target = category or i.channel
+    if target.id not in c["allowed"]: c["allowed"].append(target.id)
+    save(); await reply(i, f"Links are allowed in {target.name}.")
 
-@tree.command(description="Block links in this channel again")
-async def disallowlink(i):
-    c = cfg(i.guild)
-    if i.channel.id in c["allowed"]: c["allowed"].remove(i.channel.id)
-    save(); await reply(i, "Links are blocked here.")
+@tree.command(description="Block links in this channel or a category again")
+async def disallowlink(i, category: discord.CategoryChannel = None):
+    c = cfg(i.guild); target = category or i.channel
+    if target.id in c["allowed"]: c["allowed"].remove(target.id)
+    save(); await reply(i, f"Removed the link permission for {target.name}.")
 
 @tree.command(description="Post a ticket panel")
 @app_commands.choices(button_color=[app_commands.Choice(name=n, value=v) for n, v in (("blue", 1), ("grey", 2), ("green", 3), ("red", 4))])
@@ -724,11 +710,11 @@ async def quotalb(i):
     c = cfg(i.guild); q = c["quota"]
     if not q: return await reply(i, "No quota has been set up yet.")
     role = i.guild.get_role(q["role"])
-    if not role or not (is_admin(i.user) or role in i.user.roles): return await reply(i, "This is for staff only.")
+    if not role: return await reply(i, "The quota role no longer exists.")
     start = monday(); end = (start + dt.timedelta(days=7)).timestamp()
     rows = sorted(((*progress(c, m.id, start.timestamp(), end), m.id) for m in role.members if not m.bot), reverse=True)[:10]
     text = "\n".join(f"**{n}.** <@{uid}>: {l} partnerships, {sent} messages" for n, (l, sent, uid) in enumerate(rows, 1))
-    await reply(i, "**🏆 Staff this week**\n" + (text or "No staff found."))
+    await i.response.send_message(embed=box("**🏆 Staff this week**\n" + (text or "No staff found.")))
 
 strikes = app_commands.Group(name="strikes", description="View or remove staff strikes")
 
@@ -761,6 +747,122 @@ async def loa(i):
     await i.channel.send(embed=discord.Embed(description="## 🏖️ Request a leave of absence", color=BLUE), view=LoaButton())
     await reply(i, "Panel posted.")
 
+# ---------------- giveaways ----------------
+def giveaways(guild): return cfg(guild).setdefault("giveaways", {})
+
+def seconds(text):
+    text = text.lower().replace(" ", "")
+    if not re.fullmatch(r"(\d+[smhdw])+", text): return 0
+    unit = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+    return sum(int(n) * unit[u] for n, u in re.findall(r"(\d+)([smhdw])", text))
+
+def enter_view(label="Enter", style=discord.ButtonStyle.primary, disabled=False):
+    view = ui.View(timeout=None)
+    b = ui.Button(label=label, emoji="🎉", style=style, custom_id="gw_enter", disabled=disabled)
+    async def go(i):
+        g = giveaways(i.guild).get(str(i.message.id))
+        if not g or g["ended"] or time.time() >= g["end"]: return await reply(i, "This giveaway has ended.")
+        if i.user.id in g["entries"]: return await reply(i, "You're already entered.")
+        g["entries"].append(i.user.id); save()
+        await reply(i, "You're entered. Good luck!")
+    b.callback = go
+    view.add_item(b)
+    return view
+
+async def draw(guild, g, exclude=()):
+    pool = []
+    for uid in g["entries"]:
+        if uid in exclude: continue
+        try: await guild.fetch_member(uid)
+        except discord.NotFound: continue
+        except discord.HTTPException: pass
+        pool.append(uid)
+    return random.sample(pool, min(g["winners"], len(pool)))
+
+async def announce(channel, g, won):
+    mentions = " ".join(f"<@{u}>" for u in won)
+    text = f"🎉 Winners: {mentions}" if won else "No eligible entries."
+    m = await channel.send(mentions or None, embed=box(f"{text}\n\n{g['text']}"[:4096]), view=RerollView(), allowed_mentions=USERS)
+    g["result"] = m.id
+    g["past"] = g.get("past", []) + won
+    save()
+
+class RerollView(ui.View):
+    def __init__(self): super().__init__(timeout=None)
+    @ui.button(label="Reroll", emoji="🔁", style=discord.ButtonStyle.secondary, custom_id="gw_reroll")
+    async def go(self, i, _):
+        if not is_admin(i.user): return await reply(i, "Administrators only.")
+        await i.response.defer(ephemeral=True)
+        g = next((g for g in giveaways(i.guild).values() if g.get("result") == i.message.id), None)
+        if not g: return await reply(i, "This giveaway can't be rerolled.")
+        won = await draw(i.guild, g, set(g.get("past", [])))
+        if not won: return await reply(i, "There is nobody else to pick.")
+        try: await i.message.edit(view=None)
+        except discord.HTTPException: pass
+        await announce(i.channel, g, won)
+        await reply(i, "Rerolled.")
+
+@tasks.loop(seconds=10)
+async def draws():
+    for guild in bot.guilds:
+        for mid, g in list(giveaways(guild).items()):
+            if g["ended"] or time.time() < g["end"]: continue
+            ch = await get_channel(guild, g["channel"])
+            if not ch: continue
+            try:
+                await ch.get_partial_message(int(mid)).edit(view=enter_view(g["label"], discord.ButtonStyle(g["style"]), True))
+                await announce(ch, g, await draw(guild, g))
+                g["ended"] = True; save()
+            except discord.NotFound:
+                giveaways(guild).pop(mid, None); save()
+            except discord.HTTPException: pass
+
+@draws.before_loop
+async def draws_ready(): await bot.wait_until_ready()
+
+@tree.command(description="Start a giveaway. Time like 30m, 2h, 3d or 1w")
+@app_commands.rename(duration="time")
+@app_commands.choices(button_color=[app_commands.Choice(name=n, value=v) for n, v in (("blue", 1), ("grey", 2), ("green", 3), ("red", 4))])
+async def giveawaycreate(i, text: app_commands.Range[str, 1, 3000], button_text: app_commands.Range[str, 1, 80],
+                         button_color: int, duration: str, winners: app_commands.Range[int, 1, 50]):
+    length = seconds(duration)
+    if not 10 <= length <= 5184000: return await reply(i, "Use a time between 10s and 60d, like 30m, 2h or 3d.")
+    await i.response.defer(ephemeral=True)
+    end = int(time.time()) + length
+    body = text.replace("\\n", "\n")
+    m = await i.channel.send(embed=box(f"{body}\n\n⏳ Ends <t:{end}:R>\n🏆 Winners: {winners}", title="🎉 Giveaway"),
+                             view=enter_view(button_text, discord.ButtonStyle(button_color)))
+    giveaways(i.guild)[str(m.id)] = {"channel": i.channel.id, "text": body, "label": button_text, "style": button_color,
+                                     "end": end, "winners": winners, "entries": [], "ended": False}
+    save()
+    await reply(i, "Giveaway started.")
+
+@tree.command(description="Delete a giveaway (message link, or the latest one here)")
+async def giveawaydelete(i, message: str = None):
+    await i.response.defer(ephemeral=True)
+    all_g = giveaways(i.guild)
+    if message:
+        mid = message.strip().rstrip("/").split("/")[-1]
+    else:
+        here = [k for k, g in all_g.items() if g["channel"] == i.channel.id]
+        mid = max(here, key=int) if here else None
+    g = all_g.pop(mid, None)
+    if not g: return await reply(i, "I couldn't find that giveaway.")
+    save()
+    ch = await get_channel(i.guild, g["channel"])
+    for x in (int(mid), g.get("result")):
+        if ch and x:
+            try: await ch.get_partial_message(x).delete()
+            except discord.HTTPException: pass
+    await reply(i, "Giveaway deleted.")
+
+@tree.command(description="Number of entries (server owner only)")
+async def giveawayentries(i):
+    if i.user.id != i.guild.owner_id: return await reply(i, "Only the server owner can see this.")
+    rows = [f"{'Ended' if g['ended'] else 'Running'}: {g['text'][:60]} | {len(g['entries'])} entries"
+            for g in giveaways(i.guild).values() if g["channel"] == i.channel.id]
+    await reply(i, "\n".join(rows[-15:]) or "No giveaways in this channel.")
+
 # ---------------- events ----------------
 async def moderate(msg):
     """Returns True if the message was removed."""
@@ -770,7 +872,7 @@ async def moderate(msg):
         bad = "that word isn't allowed."
     parent = getattr(ch, "parent_id", None)
     pm_post = ch.id == c.get("partnerships") and any(r.id == c.get("pm") for r in getattr(m, "roles", []))
-    allowed = is_admin(m) or pm_post or ch.id in c["allowed"] or parent in c["allowed"] or str(ch.id) in c["threads"]
+    allowed = is_admin(m) or pm_post or ch.id in c["allowed"] or parent in c["allowed"] or getattr(ch, "category_id", None) in c["allowed"] or str(ch.id) in c["threads"]
     if not bad and not allowed and LINK.search(msg.content): bad = "links aren't allowed here."
     if not bad: return False
     try:
@@ -839,6 +941,30 @@ async def on_member_join(m):
     await daily(m.guild, m)
 
 @bot.event
+async def on_raw_thread_delete(p):
+    guild = bot.get_guild(p.guild_id)
+    if not guild: return
+    c = cfg(guild)
+    c["threads"].pop(str(p.thread_id), None); c["loa"].pop(str(p.thread_id), None)
+    for feed in c["feeds"].values():
+        for key in ("thread", "daily"):
+            if feed.get(key) == p.thread_id:
+                feed[key] = 0
+                if key == "daily": feed["next"] = time.time() + 43200
+    save()
+
+@bot.event
+async def on_raw_thread_update(p):
+    # if Discord auto-archives one of the bot's private threads, delete it
+    data = p.data
+    if data.get("thread_metadata", {}).get("archived") and data.get("type") == 12 and int(data.get("owner_id", 0)) == bot.user.id:
+        guild = bot.get_guild(p.guild_id)
+        th = await get_channel(guild, p.thread_id) if guild else None
+        if th:
+            try: await th.delete()
+            except discord.HTTPException: pass
+
+@bot.event
 async def on_raw_member_remove(p):
     guild = bot.get_guild(p.guild_id)
     if not guild: return
@@ -868,8 +994,8 @@ async def closer():
         for tid, t in list(c["threads"].items()):
             if t["kind"] == "chat" and time.time() - t["last"] >= 129600:
                 th = await get_channel(guild, int(tid))
-                if th is None or await delete_partnership_thread(th):
-                    c["threads"].pop(tid, None); save()
+                if th: await close(th)
+                c["threads"].pop(tid, None); save()
 
 @tasks.loop(minutes=10)
 async def weekly():
