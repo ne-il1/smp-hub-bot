@@ -84,7 +84,7 @@ async def valid_invite(text, counts=False):
     return inv if inv.guild else None
 
 # ---------------- server directory ----------------
-TAGS = ["SMP", "Community server", "Store", "Server finder", "MC server", "Service"]
+TAGS = ["SMP", "Community server", "Store", "Server finder", "MC server", "Service", "Java", "Bedrock"]
 SORTS = {"most": "Most members", "fewest": "Fewest members", "best": "Best rating",
          "count": "Most ratings", "close": "Closest to your members", "new": "Newest (all servers)"}
 NEVER = "That invite expires or is invalid. Please use an invite link that **never expires**."
@@ -223,7 +223,7 @@ class SizeForm(ui.Modal, title="Your server"):
 class BrowseMenu(ui.View):
     def __init__(self):
         super().__init__(timeout=600); self.tags, self.sort = [], None
-    @ui.select(placeholder="What are you searching for?", max_values=7, options=[discord.SelectOption(label=t) for t in TAGS + ["A little bit of everything"]])
+    @ui.select(placeholder="What are you searching for?", max_values=len(TAGS) + 1, options=[discord.SelectOption(label=t) for t in TAGS + ["A little bit of everything"]])
     async def what(self, i, select):
         self.tags = TAGS if "A little bit of everything" in select.values else list(select.values)
         await i.response.defer()
@@ -757,7 +757,7 @@ def seconds(text):
     return sum(int(n) * unit[u] for n, u in re.findall(r"(\d+)([smhdw])", text))
 
 def invited(g, uid): return len(g.get("inv", {}).get(str(uid), []))
-def qualifies(g, uid): return invited(g, uid) >= g.get("need", 0)
+def qualifies(g, uid): return uid in g.get("added", []) or invited(g, uid) >= g.get("need", 0)
 
 INVITES = {}   # guild id -> {code: (uses, inviter id, max uses)}
 
@@ -893,6 +893,18 @@ async def invitegiveaway(i, invites: app_commands.Range[int, 1, 1000], winners: 
                                      "need": invites, "inv": {}, "notified": []}
     save()
     await reply(i, "Invite giveaway started. Counting invites from now.")
+
+@tree.command(description="Enter someone into the latest active giveaway")
+async def addgiveaway(i, user: discord.Member):
+    if user.bot: return await reply(i, "Bots can't enter giveaways.")
+    active = {k: g for k, g in giveaways(i.guild).items() if not g["ended"] and time.time() < g["end"]}
+    here = [k for k, g in active.items() if g["channel"] == i.channel.id]
+    if not active: return await reply(i, "There is no active giveaway.")
+    g = active[max(here or active, key=int)]
+    if user.id not in g.setdefault("added", []): g["added"].append(user.id)
+    if user.id not in g["entries"]: g["entries"].append(user.id)
+    save()
+    await reply(i, f"{user.mention} is entered in the giveaway in <#{g['channel']}>.")
 
 @tree.command(description="Delete a giveaway (message link, or the latest one here)")
 async def giveawaydelete(i, message: str = None):
