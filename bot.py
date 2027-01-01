@@ -756,12 +756,48 @@ def seconds(text):
     unit = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
     return sum(int(n) * unit[u] for n, u in re.findall(r"(\d+)([smhdw])", text))
 
+def invited(g, uid): return len(g.get("inv", {}).get(str(uid), []))
+def qualifies(g, uid): return invited(g, uid) >= g.get("need", 0)
+
+INVITES = {}   # guild id -> {code: (uses, inviter id, max uses)}
+
+async def snapshot(guild):
+    try: found = await guild.invites()
+    except discord.HTTPException: return None
+    return {v.code: (v.uses or 0, v.inviter.id if v.inviter else None, v.max_uses or 0) for v in found}
+
+async def track_join(member):
+    guild = member.guild
+    async with bot.locks[f"inv{guild.id}"]:
+        old, new = INVITES.get(guild.id), await snapshot(guild)
+        if new is None: return
+        INVITES[guild.id] = new
+        if old is None or member.bot: return
+        used = [v[1] for code, v in new.items() if v[0] > old.get(code, (0,))[0]]
+        if not used:   # a limited invite disappears after its last use
+            used = [v[1] for code, v in old.items() if code not in new and v[2] and v[0] == v[2] - 1]
+        if len(used) != 1 or not used[0] or used[0] == member.id: return
+        inviter = used[0]
+        for g in list(giveaways(guild).values()):
+            if g["ended"] or not g.get("need") or time.time() >= g["end"]: continue
+            if any(member.id in ids for ids in g["inv"].values()): continue
+            g["inv"].setdefault(str(inviter), []).append(member.id); save()
+            n = invited(g, inviter)
+            if n >= g["need"] and inviter not in g["notified"]:
+                g["notified"].append(inviter); save()
+                ch = await get_channel(guild, g["channel"])
+                if ch:
+                    try: await ch.send(f"<@{inviter}> has now {n} invite(s), you can now participate in the event", allowed_mentions=USERS)
+                    except discord.HTTPException: pass
+
 def enter_view(label="Enter", style=discord.ButtonStyle.primary, disabled=False):
     view = ui.View(timeout=None)
     b = ui.Button(label=label, emoji="🎉", style=style, custom_id="gw_enter", disabled=disabled)
     async def go(i):
         g = giveaways(i.guild).get(str(i.message.id))
         if not g or g["ended"] or time.time() >= g["end"]: return await reply(i, "This giveaway has ended.")
+        if not qualifies(g, i.user.id):
+            return await reply(i, f"You have {invited(g, i.user.id)}/{g['need']} invites. Invite more people to enter.")
         if i.user.id in g["entries"]: return await reply(i, "You're already entered.")
         g["entries"].append(i.user.id); save()
         await reply(i, "You're entered. Good luck!")
@@ -772,7 +808,7 @@ def enter_view(label="Enter", style=discord.ButtonStyle.primary, disabled=False)
 async def draw(guild, g, exclude=()):
     pool = []
     for uid in g["entries"]:
-        if uid in exclude: continue
+        if uid in exclude or not qualifies(g, uid): continue
         try: await guild.fetch_member(uid)
         except discord.NotFound: continue
         except discord.HTTPException: pass
@@ -836,6 +872,27 @@ async def giveawaycreate(i, text: app_commands.Range[str, 1, 3000], button_text:
                                      "end": end, "winners": winners, "entries": [], "ended": False}
     save()
     await reply(i, "Giveaway started.")
+
+@tree.command(description="Giveaway you enter by inviting people. Time like 2h, 3d or 1w")
+@app_commands.rename(duration="time")
+@app_commands.choices(button_color=[app_commands.Choice(name=n, value=v) for n, v in (("blue", 1), ("grey", 2), ("green", 3), ("red", 4))])
+async def invitegiveaway(i, invites: app_commands.Range[int, 1, 1000], winners: app_commands.Range[int, 1, 50], duration: str,
+                         text: app_commands.Range[str, 1, 3000], button_text: app_commands.Range[str, 1, 80], button_color: int):
+    length = seconds(duration)
+    if not 10 <= length <= 5184000: return await reply(i, "Use a time between 10s and 60d, like 30m, 2h or 3d.")
+    await i.response.defer(ephemeral=True)
+    now = await snapshot(i.guild)
+    if now is None: return await reply(i, "I need the Manage Server permission to count invites.")
+    INVITES[i.guild.id] = now
+    end = int(time.time()) + length
+    body = text.replace("\\n", "\n")
+    m = await i.channel.send(embed=box(f"{body}\n\n📨 Invites needed: {invites}\n⏳ Ends <t:{end}:R>\n🏆 Winners: {winners}", title="🎉 Invite Giveaway"),
+                             view=enter_view(button_text, discord.ButtonStyle(button_color)))
+    giveaways(i.guild)[str(m.id)] = {"channel": i.channel.id, "text": body, "label": button_text, "style": button_color,
+                                     "end": end, "winners": winners, "entries": [], "ended": False,
+                                     "need": invites, "inv": {}, "notified": []}
+    save()
+    await reply(i, "Invite giveaway started. Counting invites from now.")
 
 @tree.command(description="Delete a giveaway (message link, or the latest one here)")
 async def giveawaydelete(i, message: str = None):
@@ -934,7 +991,19 @@ async def on_raw_message_delete(p):
     save()
 
 @bot.event
+async def on_ready():
+    for guild in bot.guilds:
+        now = await snapshot(guild)
+        if now is not None: INVITES[guild.id] = now
+
+@bot.event
+async def on_invite_create(invite):
+    if invite.guild:
+        INVITES.setdefault(invite.guild.id, {})[invite.code] = (invite.uses or 0, invite.inviter.id if invite.inviter else None, invite.max_uses or 0)
+
+@bot.event
 async def on_member_join(m):
+    await track_join(m)
     w = cfg(m.guild)["welcome"]
     ch = m.guild.get_channel(w.get("channel", 0))
     if ch: await ch.send(m.mention, embed=box(w["text"].replace("(user)", m.mention)), allowed_mentions=USERS)
@@ -973,6 +1042,10 @@ async def on_raw_member_remove(p):
         if item["user"] == p.user.id:
             c["servers"].pop(gid); c["ratings"].pop(gid, None)
     c["feeds"].pop(str(p.user.id), None)
+    for g in giveaways(guild).values():
+        if g["ended"]: continue
+        for ids in g.get("inv", {}).values():
+            if p.user.id in ids: ids.remove(p.user.id)
     save()
 
 @bot.event
